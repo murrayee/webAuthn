@@ -1,0 +1,10 @@
+auth-options.json
+registration-options.json
+registration-attestation.json
+sign-passkey.json
+registration-options.json
+registration-attestation.json
+sign-passkey.json 
+gate-attestation.example.json
+gate-attestation.json
+gate-assertion.example.json
