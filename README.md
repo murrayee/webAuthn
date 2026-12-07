@@ -1,14 +1,58 @@
-# Passkey 是什么？
+# Passkey 原理与实现
 
-第一次在网站上添加 Passkey 时，手机、电脑或安全密钥会创建一对密钥。**私钥由认证器管理，网站登记对应的公钥。** 下次登录，网站发来一个新的随机值，认证器用原来的私钥签名，网站用保存的公钥验签。这个随机值叫 `challenge`。 [FIDO Alliance Passkeys](https://fidoalliance.org/passkeys/)
+Passkey（通行密钥）是网站用来登录的一种公钥凭证。**注册时生成密钥对，登录时用私钥签名，网站用登记过的公钥验签。** 私钥由认证器或凭证提供方管理。 [FIDO Alliance Passkeys](https://fidoalliance.org/passkeys/) · [W3C WebAuthn](https://www.w3.org/TR/webauthn-3/)
 
-**WebAuthn** 是网页使用这种凭证的标准。**浏览器**负责把网站的请求交给认证器，并把结果送回网页。**认证器**负责管理密钥、确认用户操作和签名。它可以来自系统、密码管理器或 FIDO2 安全密钥。指纹、面容或 PIN 用来确认用户当前可以使用这份凭证。 [W3C WebAuthn](https://www.w3.org/TR/webauthn-3/)
+## 术语
 
-以下用同一个例子。小林在 `https://login.example.com` 上给自己的账号添加 Passkey。网站配置的 **RP ID** 是 `example.com`，它标识凭证属于哪个网站。**Origin** 是当前网页的来源，这里是 `https://login.example.com`。注册和登录时，服务端都会按配置检查这两个值。
+| 术语 | 含义 |
+| --- | --- |
+| **WebAuthn** | W3C 的网页公钥认证标准。定义浏览器的注册与登录方法，以及服务端怎么验证响应。 |
+| **Authenticator（认证器）** | 创建、管理和使用凭证的组件，例如系统凭证提供方、密码管理器或 FIDO2 安全密钥。 |
+| **RP（依赖方）** | 接入登录的网站服务。`RP ID` 是凭证所属的域名标识，例如 `example.com`。 |
+| **Origin（来源）** | 网页的协议、主机和端口，例如 `https://login.example.com`。 |
+| **Challenge（挑战值）** | 网站为一次注册或登录生成的随机值，用于把响应对应到本次请求。 |
+| **Credential ID（凭证 ID）** | 认证器生成的凭证标识。网站按它查询注册时保存的公钥。 |
+| **User Handle（用户句柄）** | 网站给账号分配的稳定标识，对应注册时的 `user.id`。一个账号可以登记多个凭证。 |
+| **Attestation（注册证明）** | 注册环节的证明信息。`attestationObject` 包含认证器数据、证明格式和证明声明。 |
+| **Assertion（认证断言）** | 登录结果，包含凭证 ID、客户端数据、认证器数据和本次签名。 |
+| **UP / UV** | UP 表示用户在场。UV 表示认证器完成了本地用户验证，例如 PIN、指纹或面容验证。 |
+
+## 生成密钥对
+
+`generate-passkey.mjs` 使用 Node.js 内置的 `node:crypto`。`prime256v1` 是 P-256 在这套 API 中的名称。生成器随机选取私钥 `d`，再按曲线参数计算公钥点 `Q = dG`。两把钥匙都以 `KeyObject` 返回。 [生成密钥源码](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/generate-passkey.mjs:203) · [Node.js 密钥生成 API](https://nodejs.org/api/crypto.html#cryptogeneratekeypairsynctype-options)
+
+```js
+const { publicKey, privateKey } = generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+});
+```
+
+源码把公钥保存为 **SPKI**，把私钥保存为 **PKCS#8**。两种格式规定密钥的二进制结构。Base64 把那些字节表示成文本，便于存进 JSON。私钥导出的关键调用如下。 [公钥导出](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/generate-passkey.mjs:191) · [私钥导出](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/generate-passkey.mjs:212)
+
+```js
+privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64')
+```
+
+**本地软件生成的密钥包**
+
+这是 `generate-passkey.mjs` 输出中与密钥直接相关的字段。这里沿用上面的示例公钥和凭证 ID 来对照字段。公钥的二进制结构是 SPKI，私钥的结构是 PKCS#8，软件包里两者用普通 Base64 表示。浏览器返回给网站的注册响应里只有公开凭证数据。 [本地输出结构](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/generate-passkey.mjs:212)
+
+```json
+{
+  "rpId": "example.com",
+  "origin": "https://login.example.com",
+  "userHandle": "ZXhhbXBsZS11c2VyLTAx",
+  "credentialId": "e2hTdJP96EeHURwF4Cvat0VSAaQ",
+  "keyPair": {
+    "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUeeJ0U4/SfF+E2T/+BLtPu3ztzpntiO9Phc3yZUL+bAhz9UC3alFAKxPZ2sRWJespUdmhDsMeoYM1Sy9g05haA==",
+    "privateKey": "<Base64 编码的 PKCS#8 私钥>"
+  }
+}
+```
 
 ## 注册：生成凭证，登记公钥
 
-小林点击「添加 Passkey」。网站先下发注册选项。`rp.id` 是网站标识，`user.id` 是账号标识，`alg: -7` 表示 ES256。
+注册需要网站发出新的 `challenge`，同时指定 `rp.id`、`user.id` 和允许的算法。这个原生 WebAuthn 示例要求创建可发现的凭证，`alg: -7` 表示 ES256。
 
 **网站 → 浏览器，注册选项 JSON**
 
@@ -20,8 +64,8 @@
   },
   "user": {
     "id": "ZXhhbXBsZS11c2VyLTAx",
-    "name": "xiaolin",
-    "displayName": "小林"
+    "name": "demo-user",
+    "displayName": "Demo User"
   },
   "challenge": "ddpx-GBaCMkNNp1fMJWK7hLcQgiDENPT",
   "pubKeyCredParams": [
@@ -47,7 +91,7 @@ const credential = await navigator.credentials.create({ publicKey: registrationO
 
 1. **浏览器**检查当前页面来源和 RP ID，并生成 `clientDataJSON`。它包含操作类型 `webauthn.create`、本次 challenge 和页面来源。浏览器把这段数据的哈希以及注册选项交给认证器。
 2. **认证器**执行 `makeCredential`。在用户确认后，生成一对密钥和一个 `credentialId`。它保管私钥，把公开的凭证数据交回浏览器。
-3. **网站**收到 `clientDataJSON` 和 `attestationObject`。它校验这次注册的上下文，从 `attestationObject` 中取出凭证 ID 和公钥，绑定到小林的账号。以后拿到同一个凭证 ID，就能找到对应公钥。 [W3C 创建凭证](https://www.w3.org/TR/webauthn-3/#sctn-createCredential) · [服务端注册验证](https://www.w3.org/TR/webauthn-3/#sctn-registering-a-new-credential)
+3. **网站**收到 `clientDataJSON` 和 `attestationObject`。它校验这次注册的上下文，从 `attestationObject` 中取出凭证 ID 和公钥，绑定到 `user.id` 对应的账号。以后拿到同一个凭证 ID，就能找到对应公钥。 [W3C 创建凭证](https://www.w3.org/TR/webauthn-3/#sctn-createCredential) · [服务端注册验证](https://www.w3.org/TR/webauthn-3/#sctn-registering-a-new-credential)
 
 **浏览器 → 网站，注册结果 JSON**
 
@@ -72,11 +116,33 @@ const credential = await navigator.credentials.create({ publicKey: registrationO
 }
 ```
 
-`attestationObject` 是一个 CBOR 对象。`authData` 里有凭证数据，其中公钥使用 `COSE_Key` 格式。`fmt` 和 `attStmt` 表示证明类型和内容。以源码里的两种形式为例，`none` 的证明声明为空，`packed` 自证明可以用这把凭证自己的公钥验签。 [W3C 注册证明](https://www.w3.org/TR/webauthn-3/#sctn-attestation)
+### 注册证明怎么生成？
+
+浏览器生成 `clientDataJSON`，其中有注册的 challenge、Origin 和类型 `webauthn.create`。认证器生成 `attestationObject`，它是一个包含三部分的 CBOR 对象。 [W3C 注册证明](https://www.w3.org/TR/webauthn-3/#sctn-attestation)
+
+| 字段 | 内容 |
+| --- | --- |
+| `fmt` | 证明格式，例如 `none` 或 `packed`。 |
+| `authData` | 认证器数据，包含 RP ID 哈希、凭证 ID 和 `COSE_Key` 格式的公钥。 |
+| `attStmt` | 证明声明。`none` 的声明为空，`packed` 自证明包含算法和签名。 |
+
+`generate-passkey.mjs` 的新密钥分支生成 `none` 格式。`create-registration-attestation.mjs` 用已有密钥生成 `packed` 自证明。它先导入 PKCS#8 私钥，从它派生 SPKI 公钥，再和包里存的公钥比较。 [新密钥的注册分支](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/generate-passkey.mjs:200) · [已有密钥的公私钥核对](/Users/moli/Workspace/webAuthn/create-registration-attestation.mjs:38)
+
+```js
+const publicKey = createPublicKey(privateKey);
+if (
+    publicKey.export({ format: 'der', type: 'spki' }).toString('base64') !==
+    passkey.keyPair.publicKey
+) {
+    throw new Error('Private and public keys in the passkey package differ');
+}
+```
+
+`packed` 自证明使用凭证私钥签署注册时的 `authData` 与 `SHA-256(clientDataJSON)` 的拼接结果。签名位于 `attStmt.sig`。服务端用这次注册响应里的凭证公钥验签，同时检查注册 challenge、来源和账号上下文，之后才登记公钥。到了登录阶段，服务端用已经登记的那份公钥验签。 [W3C Packed Attestation](https://www.w3.org/TR/webauthn-3/#sctn-packed-attestation)
 
 ## 登录：签这一次的消息
 
-下次小林点击「使用 Passkey 登录」。网站给出**新的** `challenge`。这个示例已选定账号，所以 `allowCredentials` 指向注册时的同一个凭证 ID。
+登录时网站发出**新的** `challenge`。示例按已选定的账号登录，`allowCredentials` 带着注册时的同一个凭证 ID。让认证器选择账号的流程可以省略 `allowCredentials`。
 
 **网站 → 浏览器，登录选项 JSON**
 
@@ -100,8 +166,8 @@ const assertion = await navigator.credentials.get({ publicKey: authenticationOpt
 ```
 
 1. **浏览器**生成这次的 `clientDataJSON`，类型变成 `webauthn.get`。它把数据的哈希和 RP ID 交给认证器。
-2. **认证器**执行 `getAssertion`。选中小林已有的凭证，按要求确认用户操作，生成 `authenticatorData`，再用原来的私钥签名。
-3. **网站**收到 `assertion`（认证断言）。通过凭证 ID 查到小林的账号和公钥，再核对本次的 challenge、来源、RP ID 和所需的用户验证结果。签名验证通过后，网站消费 challenge 并建立会话。 [W3C 验证断言](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)
+2. **认证器**执行 `getAssertion`。选中已有凭证，按要求确认用户操作，生成 `authenticatorData`，再用原来的私钥签名。
+3. **网站**收到 `assertion`（认证断言）。通过凭证 ID 查到账号和公钥，再核对本次的 challenge、来源、RP ID 和所需的用户验证结果。签名验证通过后，网站消费 challenge 并建立会话。 [W3C 验证断言](https://www.w3.org/TR/webauthn-3/#sctn-verifying-assertion)
 
 **浏览器 → 网站，登录断言 JSON**
 
@@ -135,46 +201,31 @@ const assertion = await navigator.credentials.get({ publicKey: authenticationOpt
 | --- | --- |
 | `id` | 查找注册时保存的公钥和账号。 |
 | `response.clientDataJSON` | 检查 challenge、网页来源和本次操作的类型。 |
-| `response.authenticatorData` | 检查 RP ID 的哈希和认证器报告的状态，包括是否完成用户验证。 |
+| `response.authenticatorData` | 检查 RP ID 的哈希、UP 和按策略要求的 UV，还可读取签名计数器。 |
 | `response.signature` | 用已登记的公钥验签。 |
 | `response.userHandle` | 若返回该字段，核对它对应的账号与凭证记录是否一致。 |
 
-实际签名覆盖的是 **`authenticatorData` 拼接 `SHA-256(clientDataJSON)`**。服务端用浏览器返回的原始 `clientDataJSON` 字节计算哈希，然后按相同方式拼接，再验签。 [W3C 认证器数据](https://www.w3.org/TR/webauthn-3/#sctn-authenticator-data)
+### 断言里的签名是怎么生成的？
 
-## 密钥和签名的关键代码
+`clientDataJSON` 来自浏览器，包含 challenge、Origin 和类型 `webauthn.get`。`authenticatorData` 来自认证器，基本结构是 32 字节的 RP ID 哈希、1 字节标志位和 4 字节计数器。认证器签的是 **`authenticatorData` 拼接 `SHA-256(clientDataJSON)`**。服务端对原始 `clientDataJSON` 字节做同样的哈希及拼接，再用登记过的公钥验签。 [W3C 认证器数据](https://www.w3.org/TR/webauthn-3/#sctn-authenticator-data) · [W3C 断言签名](https://www.w3.org/TR/webauthn-3/#sctn-op-get-assertion)
 
-下面是 Node 里的三步。它们对应生成密钥、用私钥签名、用公钥验签三个运算。`message` 表示待签字节，实际网站验签时用的是它登记过的公钥。
+`sign-passkey.mjs` 先导入本地软件包里的 PKCS#8 私钥，检查曲线和公私钥是否匹配。以下是导入的关键调用。 [私钥导入源码](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/sign-passkey.mjs:86)
 
 ```js
-import { generateKeyPairSync, sign, verify } from 'node:crypto'
-
-const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-const signature = sign('sha256', message, { key: privateKey, dsaEncoding: 'der' })
-const valid = verify('sha256', message, publicKey, signature)
+const privateKey = createPrivateKey({
+    key: Buffer.from(keyPair.privateKey, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+});
 ```
 
-| 源码 | 对应哪一步 |
-| --- | --- |
-| [generate-passkey.mjs](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/generate-passkey.mjs:200) | 生成 P-256 密钥对。软件包里公钥用 SPKI 表示，私钥用 PKCS#8 表示。 |
-| [create-registration-attestation.mjs](/Users/moli/Workspace/webAuthn/create-registration-attestation.mjs:38) | 导入已有私钥，核对派生公钥，再生成注册用的自证明。 |
-| [sign-passkey.mjs](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/sign-passkey.mjs:86) | 导入已有私钥，用它生成登录签名。ES256 断言中的 ECDSA 签名用 DER 编码。 |
+签名使用 Node 的 `sign()`。下面只保留密码运算调用，`message` 表示待签的字节。`sign()` 按 SHA-256 处理消息，再把 ECDSA 的 `r` 和 `s` 编成 ASN.1 DER。断言里的 `signature` 字段用 Base64URL 表示这些字节。 [签名源码](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/sign-passkey.mjs:120) · [Node.js 签名编码](https://nodejs.org/api/crypto.html#cryptosignalgorithm-data-key-callback)
 
-**本地软件生成的密钥包**
-
-这是 `generate-passkey.mjs` 输出中与密钥直接相关的字段。这里沿用上面的示例公钥和凭证 ID 来对照字段。公钥的二进制结构是 SPKI，私钥的结构是 PKCS#8，软件包里两者用普通 Base64 表示。浏览器返回给网站的注册响应里只有公开凭证数据。 [本地输出结构](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/generate-passkey.mjs:212)
-
-```json
-{
-  "rpId": "example.com",
-  "origin": "https://login.example.com",
-  "userHandle": "ZXhhbXBsZS11c2VyLTAx",
-  "credentialId": "e2hTdJP96EeHURwF4Cvat0VSAaQ",
-  "keyPair": {
-    "publicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEUeeJ0U4/SfF+E2T/+BLtPu3ztzpntiO9Phc3yZUL+bAhz9UC3alFAKxPZ2sRWJespUdmhDsMeoYM1Sy9g05haA==",
-    "privateKey": "<Base64 编码的 PKCS#8 私钥>"
-  }
-}
+```js
+const signature = sign('sha256', message, { key: privateKey, dsaEncoding: 'der' });
 ```
+
+上面的注册和登录 JSON 走原生方法，`userVerification: 'required'` 要求设备级用户验证。两份本地软件工具收到这个要求会报错。 [注册工具的验证条件](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/generate-passkey.mjs:89) · [登录工具的验证条件](/Users/moli/Workspace/Blockchain/brush/app/brush-app-renderer/scripts/sign-passkey.mjs:71)
 
 ## P-256、ECDSA 和比特币
 
